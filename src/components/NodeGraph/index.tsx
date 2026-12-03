@@ -42,6 +42,109 @@ interface Graph {
   connections: Connection[];
 }
 
+// Backend NodeInfo shape (get_graph_info)
+interface BackendPinInfo {
+  name: string;
+  data_type: string;
+}
+
+interface BackendNodeInfo {
+  id: string;
+  name: string;
+  node_type: string;
+  input_count: number;
+  output_count: number;
+  enabled: boolean;
+  position?: [number, number] | null;
+  input_pins?: BackendPinInfo[];
+  output_pins?: BackendPinInfo[];
+  parameters?: Record<string, any>;
+}
+
+interface BackendConnectionInfo {
+  id: string;
+  output_node_id: string;
+  output_pin_name: string;
+  input_node_id: string;
+  input_pin_name: string;
+}
+
+// Backend emits node_type as Debug names ("ColorCorrection", "Merge") from
+// queries but echoes the request string from create_node — normalize to
+// snake_case so frontend lookups are consistent.
+const normalizeNodeType = (t: string) =>
+  t.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+
+// ParameterValue serializes as single-key enums, e.g. {"Float": 1.0},
+// {"Vector3": [1,2,3]}, "None" — flatten to the inner scalar/array.
+const flattenParamValue = (v: any): any => {
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    const keys = Object.keys(v);
+    if (keys.length === 1) {
+      const inner = v[keys[0]];
+      return Array.isArray(inner) && inner.length === 1 ? inner[0] : inner;
+    }
+  }
+  return v === 'None' ? null : v;
+};
+
+// Approximate on-node port positions so connection lines land on the port
+// rows (node is ~200px wide with a ~36px header, ports ~24px tall).
+const portPosition = (type: 'input' | 'output', index: number) => ({
+  x: type === 'input' ? 6 : 194,
+  y: 48 + index * 24,
+});
+
+// Map a backend node description onto the local Node shape. Prefers real
+// pin names from the backend; falls back to synthesized ports from counts.
+const toFrontendNode = (
+  n: Pick<BackendNodeInfo, 'id' | 'name' | 'node_type'> & Partial<BackendNodeInfo>,
+  fallbackPosition: { x: number; y: number }
+): Node => {
+  const position = Array.isArray(n.position)
+    ? { x: n.position[0], y: n.position[1] }
+    : fallbackPosition;
+
+  const inputs = (n.input_pins ?? []).length
+    ? n.input_pins!.map((pin, i) => ({
+        id: pin.name,
+        name: pin.name,
+        type: 'input' as const,
+        dataType: pin.data_type.toLowerCase(),
+        position: portPosition('input', i),
+      }))
+    : Array.from({ length: n.input_count ?? 0 }, (_, i) => ({
+        id: `input_${i}`,
+        name: `input_${i}`,
+        type: 'input' as const,
+        dataType: 'image',
+        position: portPosition('input', i),
+      }));
+
+  const outputs = (n.output_pins ?? []).length
+    ? n.output_pins!.map((pin, i) => ({
+        id: pin.name,
+        name: pin.name,
+        type: 'output' as const,
+        dataType: pin.data_type.toLowerCase(),
+        position: portPosition('output', i),
+      }))
+    : Array.from({ length: n.output_count ?? 0 }, (_, i) => ({
+        id: `output_${i}`,
+        name: `output_${i}`,
+        type: 'output' as const,
+        dataType: 'image',
+        position: portPosition('output', i),
+      }));
+
+  const parameters: Record<string, any> = {};
+  for (const [key, value] of Object.entries(n.parameters ?? {})) {
+    parameters[key] = flattenParamValue(value);
+  }
+
+  return { id: n.id, type: normalizeNodeType(n.node_type), name: n.name, position, inputs, outputs, parameters };
+};
+
 export const NodeGraphEditor: React.FC = () => {
   const [graph, setGraph] = useState<Graph>({
     id: '',
@@ -61,16 +164,61 @@ export const NodeGraphEditor: React.FC = () => {
   const canvasRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
 
+  // Fetch the backend graph and merge it into local state, preserving
+  // positions/parameters of nodes we already know about.
+  const refreshGraph = useCallback(async () => {
+    const graphInfo = await invoke<{ nodes?: BackendNodeInfo[]; connections?: BackendConnectionInfo[] }>('get_graph_info');
+    setGraph(prev => ({
+      ...prev,
+      nodes: (graphInfo?.nodes ?? []).map((n, i) => {
+        const existing = prev.nodes.find(p => p.id === n.id);
+        const mapped = toFrontendNode(n, existing?.position ?? {
+          x: 100 + (i % 4) * 220,
+          y: 100 + Math.floor(i / 4) * 160,
+        });
+        // Prefer a locally-dragged position over the backend's stored one
+        if (existing) mapped.position = existing.position;
+        if (existing && Object.keys(mapped.parameters).length === 0) {
+          mapped.parameters = existing.parameters;
+        }
+        return mapped;
+      }),
+      connections: (graphInfo?.connections ?? []).map(c => ({
+        id: c.id,
+        sourceNodeId: c.output_node_id,
+        sourcePortId: c.output_pin_name,
+        targetNodeId: c.input_node_id,
+        targetPortId: c.input_pin_name,
+      })),
+    }));
+  }, []);
+
   // Initialize graph
   useEffect(() => {
     const initializeGraph = async () => {
       try {
-        const graphInfo = await invoke<Graph>('get_graph_info');
+        // Backend returns GraphInfoResponse: { node_count, connection_count,
+        // node_types, nodes: NodeInfo[] } — NodeInfo has node_type/input_count/
+        // output_count but no position/ports/parameters, so map it onto the
+        // local Node shape and lay nodes out in a grid.
+        const graphInfo = await invoke<{ nodes?: BackendNodeInfo[]; connections?: BackendConnectionInfo[] }>('get_graph_info');
         console.log('Graph initialized:', graphInfo);
-        
+
         // Load existing graph if available
-        if (graphInfo && graphInfo.nodes) {
-          setGraph(graphInfo);
+        if (graphInfo?.nodes?.length) {
+          setGraph(prev => ({
+            ...prev,
+            nodes: graphInfo.nodes!.map((n, i) =>
+              toFrontendNode(n, { x: 100 + (i % 4) * 220, y: 100 + Math.floor(i / 4) * 160 })
+            ),
+            connections: (graphInfo.connections ?? []).map(c => ({
+              id: c.id,
+              sourceNodeId: c.output_node_id,
+              sourcePortId: c.output_pin_name,
+              targetNodeId: c.input_node_id,
+              targetPortId: c.input_pin_name,
+            })),
+          }));
         }
       } catch (error) {
         console.error('Failed to initialize graph:', error);
@@ -78,28 +226,42 @@ export const NodeGraphEditor: React.FC = () => {
         console.log('Starting with empty graph');
       }
     };
-    
+
     initializeGraph();
   }, []);
 
   // Handle node creation
   const handleCreateNode = useCallback(async (nodeType: string, position: { x: number; y: number }) => {
     try {
-      // Call backend to create node
-      const newNode = await invoke<Node>('create_node', {
+      // Backend returns NodeResponse: { id, node_type, name, position: [x,y],
+      // success, message } — no ports/parameters, so normalize it onto the
+      // local Node shape before storing (raw response crashes the renderer).
+      const res = await invoke<{
+        id: string;
+        node_type: string;
+        name: string;
+        position?: [number, number] | null;
+      }>('create_node', {
         nodeType,
         position,
         name: `${nodeType}_${Date.now()}`
       });
-      
-      // Update local state with the created node
+
+      const newNode = toFrontendNode(
+        { id: res.id, name: res.name, node_type: res.node_type },
+        Array.isArray(res.position) ? { x: res.position[0], y: res.position[1] } : position
+      );
+
       setGraph(prev => ({
         ...prev,
         nodes: [...prev.nodes, newNode]
       }));
-      
+
       setSelectedNode(newNode);
       console.log('Node created successfully:', newNode);
+
+      // Sync real port counts/types from the backend in the background
+      refreshGraph().catch(() => {});
     } catch (error) {
       console.error('Failed to create node:', error);
       // Fallback to mock implementation if backend fails
@@ -122,7 +284,7 @@ export const NodeGraphEditor: React.FC = () => {
       
       setSelectedNode(mockNode);
     }
-  }, []);
+  }, [refreshGraph]);
 
   // Handle node deletion
   const handleDeleteNode = useCallback(async (nodeId: string) => {
@@ -157,23 +319,56 @@ export const NodeGraphEditor: React.FC = () => {
     }
   }, [selectedNode]);
 
+  // Move a node (live drag or sidebar X/Y inputs). `persist` syncs the
+  // position to the backend — fired once on drag end, not per mousemove.
+  const handleMoveNode = useCallback((nodeId: string, x: number, y: number, persist = true) => {
+    setGraph(prev => ({
+      ...prev,
+      nodes: prev.nodes.map(n => n.id === nodeId ? { ...n, position: { x, y } } : n)
+    }));
+
+    setSelectedNode(prev => prev?.id === nodeId ? { ...prev, position: { x, y } } : prev);
+
+    if (persist) {
+      invoke('update_node_position', { nodeId, x, y }).catch(err =>
+        console.error('Failed to persist node position:', err)
+      );
+    }
+  }, []);
+
   // Handle connection creation
   const handleCreateConnection = useCallback(async (sourceNodeId: string, sourcePortId: string, targetNodeId: string, targetPortId: string) => {
     try {
-      // Call backend to create connection
-      const newConnection = await invoke<Connection>('connect_nodes', {
+      // Backend returns ConnectionResponse: { id, output_node_id,
+      // output_pin_name, input_node_id, input_pin_name } — map onto the
+      // local Connection shape before storing.
+      const res = await invoke<{
+        id: string;
+        output_node_id: string;
+        output_pin_name: string;
+        input_node_id: string;
+        input_pin_name: string;
+      }>('connect_nodes', {
         sourceNodeId,
         sourcePortId,
         targetNodeId,
         targetPortId
       });
-      
+
+      const newConnection: Connection = {
+        id: res.id,
+        sourceNodeId: res.output_node_id,
+        sourcePortId: res.output_pin_name,
+        targetNodeId: res.input_node_id,
+        targetPortId: res.input_pin_name,
+      };
+
       // Update local state with the created connection
       setGraph(prev => ({
         ...prev,
         connections: [...prev.connections, newConnection]
       }));
-      
+
       console.log('Connection created successfully:', newConnection);
     } catch (error) {
       console.error('Failed to create connection:', error);
@@ -194,6 +389,25 @@ export const NodeGraphEditor: React.FC = () => {
       }));
     }
   }, []);
+
+  // Port-to-port wiring: click an output port to start a wire, then click
+  // an input port to complete it. Clicking elsewhere cancels.
+  const handlePortClick = useCallback((nodeId: string, portId: string, portType: 'input' | 'output') => {
+    if (!isConnecting) {
+      if (portType === 'output') {
+        setIsConnecting(true);
+        setConnectionStart({ nodeId, portId });
+      }
+      return;
+    }
+
+    if (portType === 'input' && connectionStart && connectionStart.nodeId !== nodeId) {
+      handleCreateConnection(connectionStart.nodeId, connectionStart.portId, nodeId, portId);
+    }
+
+    setIsConnecting(false);
+    setConnectionStart(null);
+  }, [isConnecting, connectionStart, handleCreateConnection]);
 
   // Handle connection deletion
   const handleDeleteConnection = useCallback(async (connectionId: string) => {
@@ -232,12 +446,17 @@ export const NodeGraphEditor: React.FC = () => {
       // Update local state immediately for responsiveness
       setGraph(prev => ({
         ...prev,
-        nodes: prev.nodes.map(node => 
-          node.id === nodeId 
+        nodes: prev.nodes.map(node =>
+          node.id === nodeId
             ? { ...node, parameters: { ...node.parameters, [parameterName]: value } }
             : node
         )
       }));
+
+      setSelectedNode(prev => prev?.id === nodeId
+        ? { ...prev, parameters: { ...prev.parameters, [parameterName]: value } }
+        : prev
+      );
       
       // Backend parameter update would go here when implemented
       console.log('Node parameter updated:', nodeId, parameterName, value);
@@ -268,8 +487,12 @@ export const NodeGraphEditor: React.FC = () => {
     } else {
       setSelectedNode(null);
       setSelectedConnection(null);
+      if (isConnecting) {
+        setIsConnecting(false);
+        setConnectionStart(null);
+      }
     }
-  }, [viewport]);
+  }, [viewport, isConnecting]);
 
   const handleCanvasMouseMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     if (isPanning) {
@@ -330,6 +553,8 @@ export const NodeGraphEditor: React.FC = () => {
     setViewport,
     handleCreateNode,
     handleDeleteNode,
+    handleMoveNode,
+    handlePortClick,
     handleCreateConnection,
     handleDeleteConnection,
     handleUpdateNodeParameter,
@@ -342,7 +567,7 @@ export const NodeGraphEditor: React.FC = () => {
 
   return (
     <NodeGraphProvider value={contextValue}>
-      <div className="flex h-screen bg-gray-900">
+      <div className="flex h-full bg-[#0d0d0d]">
         <NodeGraphToolbar />
         
         <div className="flex-1 relative overflow-hidden">
